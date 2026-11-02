@@ -38,7 +38,7 @@ table_descriptions = {
     "tblPBRs": "PBRs are Books that PMs can manage. This shows GMV and Net Targets. ",
     "tblPBR_Tickers": "Shows the tickers which are allowed in each PBR ",
     "tblMarketing_Company": "Shows the potential investors we have spoken to. ",
-    "tblMarketing_Contacts": "Shows the contact information of the investors we have spoken to. ",
+    "tblContacts": "Shows the contact information of our counterparties. Allocator roles are potential investors. Research roles are research coverage at banks. Sales roles are sales contacts at banks. ",
     "tblMarketing_Notes": "Shows the historical notes from meetings with investors we have spoken to. ",
     'tblIdeas': '''Shows ideas by analyst and date. The idea is tagged under Description. 
 IC Meeting decisions are stored here. 
