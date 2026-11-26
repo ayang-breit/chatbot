@@ -27,10 +27,10 @@ app = Flask(__name__)
 # ---------------------------------------------------------------------------
 
 ALLOWED_AST_NODES = (
-    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Constant,
-    ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.USub, ast.UAdd,
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.keyword, ast.Name,
+    ast.Constant, ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow,
+    ast.USub, ast.UAdd,
 )
-
 @t.memoize
 def get_valid_metrics_and_functions() -> Tuple[Set[str], Set[str]]:
     metric_set, func_set = set(), set()
