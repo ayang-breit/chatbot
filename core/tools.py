@@ -2,6 +2,8 @@ import time
 from collections import defaultdict
 from functools import wraps
 
+def is_collection(instance):
+    return isinstance(instance, (list, tuple, set, dict))
 
 class memoize():
     CACHE = defaultdict(dict)

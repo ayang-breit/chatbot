@@ -1,22 +1,209 @@
-from flask import Flask, request, jsonify
+import ast
+import datetime
+import io
+import re
+from typing import List, Literal, Optional, Set, Tuple
+
+import pandas as pd
+from flask import Flask, jsonify, request
 from langchain.agents import create_agent
 from langchain_anthropic import ChatAnthropic
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 from langchain_community.utilities import SQLDatabase
-from langchain_core.tools import Tool
+from langchain_core.tools import Tool, tool
 from langgraph.checkpoint.memory import MemorySaver
+from pydantic import BaseModel, Field, field_validator
 
-import datetime
 import core.config as config
+import core.constants as co
 import core.dropbox as dropbox
 import core.query as query
+import core.tools as t
 
 app = Flask(__name__)
+
+# ---------------------------------------------------------------------------
+# 1. Metric Catalog & AST Expression Validation
+# ---------------------------------------------------------------------------
+
+ALLOWED_AST_NODES = (
+    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Call, ast.Name, ast.Constant,
+    ast.Load, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.USub, ast.UAdd,
+)
+
+@t.memoize
+def get_valid_metrics_and_functions() -> Tuple[Set[str], Set[str]]:
+    metric_set, func_set = set(), set()
+    for metric, notes, source in query.list_query("select lower(metric), notes, source from tblMetricIDs"):
+        if source.lower()=='function':
+            func_set.add(metric)
+        else:
+            metric_set.add(metric)
+    return metric_set, func_set
+
+
+@t.memoize
+def format_metrics_for_prompt() -> str:
+    regular, funcs = [], []
+    for metric, notes, source in query.list_query("select lower(metric), notes, source from tblMetricIDs"):
+        if source.lower()=='function':
+            funcs.append(f"- {metric}(...): {notes}")
+        else:
+            regular.append(f"- {metric}: {notes}")
+
+    return (
+        "### Metrics (use as variables):\n"
+        + "\n".join(sorted(regular))
+        + "\n\n### Functions (callable on metrics or with empty parens):\n"
+        + "\n".join(sorted(funcs))
+    )
+
+
+def validate_metric_expression(expr: str, valid_metrics: Set[str], valid_functions: Set[str]) -> str:
+    """Ensure expression only contains safe math syntax and valid tblMetricIDs names."""
+    try:
+        tree = ast.parse(expr.strip().lower(), mode='eval')
+    except SyntaxError as e:
+        raise ValueError(f"Invalid expression syntax in '{expr}': {e}")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ALLOWED_AST_NODES):
+            raise ValueError(f"Disallowed syntax '{type(node).__name__}' in expression '{expr}'.")
+
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in valid_functions:
+                raise ValueError(f"Unknown or disallowed function in '{expr}'.")
+        elif isinstance(node, ast.Name):
+            if node.id not in valid_metrics and node.id not in valid_functions:
+                raise ValueError(f"Unknown metric '{node.id}' in expression '{expr}'.")
+
+    return expr
+
+
+class BacktestRow(BaseModel):
+    ticker: str = Field(..., description="Signal ticker, e.g. 'AAPL'")
+    tickermetric: str = Field(..., description="Metric or expression used for open/close signals")
+    open: str = Field(..., description="Threshold or metric expression to open a position")
+    close: Optional[str] = Field(None, description="Threshold or metric expression to close a position")
+    benchmark: Optional[str] = Field(None, description="Benchmark ticker for relative valuation/hedging")
+    benchmarkmetric: Optional[str] = None
+    tickermetric_open: Optional[str] = None
+    benchmarkmetric_open: Optional[str] = None
+    tickermetric_close: Optional[str] = None
+    benchmarkmetric_close: Optional[str] = None
+    tradeticker: Optional[str] = Field(None, description="Ticker to trade if different from signal ticker")
+    hedge: Optional[str] = Field(None, description="Hedge ticker if different from benchmark")
+    open_sign: Optional[Literal['<', '>']] = None
+    close_sign: Optional[Literal['<', '>']] = None
+    weight: float = Field(0.01, description="Target weight; positive for long, negative for short (e.g. 0.02 = 2%)")
+    tradeid: Optional[str] = None
+    lag: Optional[int] = None
+    maxadv: Optional[float] = None
+    nav: Optional[float] = None
+    max_deviation: Optional[float] = None
+    startdate: Optional[str] = Field(None, description="YYYY-MM-DD")
+    enddate: Optional[str] = Field(None, description="YYYY-MM-DD")
+    target_return: Optional[float] = None
+    rel_target_return: Optional[float] = None
+    stop_loss: Optional[float] = None
+    rel_stop_loss: Optional[float] = None
+    max_days: Optional[int] = None
+
+    @field_validator(
+        'tickermetric', 'benchmarkmetric',
+        'tickermetric_open', 'benchmarkmetric_open',
+        'tickermetric_close', 'benchmarkmetric_close',
+        'open', 'close',
+    )
+    @classmethod
+    def check_expression(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        valid_metrics, valid_functions = get_valid_metrics_and_functions()
+        return validate_metric_expression(str(v), valid_metrics, valid_functions)
+
+
+class SubmitBacktestInput(BaseModel):
+    backtest_name: str = Field(..., description="Short alphanumeric name for the backtest file")
+    rows: List[BacktestRow] = Field(..., min_length=1, description="List of backtest rules/rows")
+
+
+
+def sanitize_name(name: str) -> str:
+    safe_name = re.sub(r'[^a-zA-Z0-9_\-]', '_', name).strip('_')
+    if not safe_name:
+        raise ValueError("Invalid backtest name.")
+    return safe_name
+
+@t.memoize
+def backtest_config_columns():
+    return query.column_names(co.BACKTEST_CONFIG_TABLE, lowercase=True)
+
+@tool("SubmitBacktest", args_schema=SubmitBacktestInput)
+def submit_backtest_tool(backtest_name: str, rows: List[BacktestRow]) -> str:
+    """Validate a backtest configuration and upload the Excel config file to Dropbox for BacktestService."""
+    safe_name = sanitize_name(backtest_name)
+    filename = safe_name + co.EXCEL_EXTENSION
+    dropbox_path = f"/Backtests/{filename}"
+
+    df = pd.DataFrame([row.model_dump() for row in rows])
+    valid_cols = backtest_config_columns()
+    df = df.reindex(columns=[c for c in valid_cols if c in df.columns])
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
+        df.to_excel(writer, sheet_name=co.SHEET_NAME, index=False)
+    buffer.seek(0)
+
+    dropbox.write_dropbox_file(dropbox_path, buffer.getvalue())
+    return (
+        f"Uploaded '{filename}' ({len(df)} rule(s)) to Dropbox. "
+        "BacktestService will automatically detect and run it shortly."
+    )
+
+@tool("GetBacktestStatus")
+def get_backtest_status_tool(backtest_name: str) -> str:
+    """Check whether a backtest is queued, running, or complete, and return summary stats if complete."""
+    safe_name = sanitize_name(backtest_name)
+    row = query.frame_query(
+        f"select backtestid, runtime, completetime from {co.BACKTEST_TABLE} where backtest=?",
+        params=(safe_name,),
+    )
+    if len(row) == 0:
+        return f"No backtest named '{safe_name}' found in {co.BACKTEST_TABLE}."
+
+    backtestid = int(row['backtestid'].iloc[0])
+    runtime = row['runtime'].iloc[0]
+    completetime = row['completetime'].iloc[0]
+
+    if pd.isna(runtime):
+        return f"Backtest '{safe_name}' (ID {backtestid}) is queued and waiting to start."
+    if pd.isna(completetime):
+        return f"Backtest '{safe_name}' (ID {backtestid}) is currently running (started at {runtime})."
+
+    daily = query.frame_query(
+        f"select top 1 date, contribution, drawdown, net, gross "
+        f"from {co.BACKTEST_DAILY_TABLE} where backtestid=? order by date desc",
+        params=(backtestid,),
+    )
+    if len(daily) == 0:
+        return f"Backtest '{safe_name}' (ID {backtestid}) completed at {completetime}, but produced no trades."
+
+    latest = daily.iloc[0]
+    return (
+        f"Backtest '{safe_name}' (ID {backtestid}) completed at {completetime}.\n"
+        f"- Final Date: {latest['date']}\n"
+        f"- Total Contribution: {latest['contribution']:.4%}\n"
+        f"- Current Drawdown: {latest['drawdown']:.4%}\n"
+        f"- Latest Net / Gross: {latest['net']:.2%} / {latest['gross']:.2%}"
+    )
+
 
 llm = ChatAnthropic(
     model="claude-opus-5-5",
     anthropic_api_key=config.read_encrypted_flag('claude_api_key')
 )
+
 table_descriptions = {
     "tblExposure_Daily_Booked_History": "Contains Daily PL and positions keyed by Ticker, PBR (Book), and Account Number",
     "tblAccounts": "Contains Account information. Maps Account Numbers to account names and custodians. Also shows GMV and AUM numbers",
@@ -45,9 +232,8 @@ IC Meeting decisions are stored here.
 Market Beta predictions by analyst are stored under description - 'IC:Beta'. 
 Market Sector (group) return predictions by analyst are stored under description - 'IC:SectorNet' ''',
     "tblGroupIDs": "Parent key for tblGroupConstituents ",
-    "tblGroupConstituents": "Shows the constituents of every group defined in tblGroupIDs. Uses startdate / enddate logic for membership",
+    "tblGroupConstituents": "Shows the constituents of every group defined in tblGroupConstituents. Uses startdate / enddate logic for membership",
 }
-
 
 db = SQLDatabase.from_uri(
     query.URI,
@@ -70,10 +256,35 @@ dropbox_list_tool = Tool(
     description="Useful for listing contents of folders stored in Dropbox. Input should be the file path."
 )
 
-tools = [dropbox_read_tool, dropbox_list_tool] + sql_tools
+tools = [
+    dropbox_read_tool,
+    dropbox_list_tool,
+    submit_backtest_tool,
+    get_backtest_status_tool,
+] + sql_tools
 
 memory = MemorySaver()
 agent_executor = create_agent(llm, tools, checkpointer=memory)
+
+
+def build_system_prompt() -> str:
+    return f"""You are a helpful quantitative assistant. Use the tools provided to answer questions, query the database, read Dropbox files, and create or check backtests.
+
+Backtesting Rules:
+- Use `SubmitBacktest` to write a backtest Excel config and queue it for BacktestService, and `GetBacktestStatus` to check status/results.
+- You may combine metrics, functions, constants, and math operators (+, -, *, /) in `tickermetric`, `open`, and `close` (e.g., `pe * 2`, `sma(priceusd) * 0.95`, or `20`).
+- Every metric or function name you use MUST come from the Valid Metrics / Functions lists below.
+- Default `weight` is 0.01 (1% long) if unspecified. Use negative weights for short positions.
+- If required details (ticker, metric, open condition) are missing or ambiguous, ask a brief clarifying question before calling `SubmitBacktest`.
+- After submitting a backtest, summarize the exact parameters written to the config file.
+
+{format_metrics_for_prompt()}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 5. Flask Routes
+# ---------------------------------------------------------------------------
 
 @app.route('/health', methods=['GET'])
 def health():
@@ -81,6 +292,7 @@ def health():
         "status": "healthy",
         "timestamp": datetime.datetime.now().isoformat()
     }), 200
+
 
 @app.route('/api/chat', methods=['POST'])
 def chat():
@@ -92,19 +304,17 @@ def chat():
         return jsonify({"error": "Message and session_id are required"}), 400
 
     try:
-        config = {"configurable": {"thread_id": session_id}}
+        thread_config = {"configurable": {"thread_id": session_id}}
 
         messages_payload = []
-        if not memory.get(config):
-            messages_payload.append(
-                ("system", "You are a helpful assistant. Use the tools provided to answer the user's questions.")
-            )
+        if not memory.get(thread_config):
+            messages_payload.append(("system", build_system_prompt()))
 
         messages_payload.append(("user", user_message))
 
         response = agent_executor.invoke(
             {"messages": messages_payload},
-            config=config
+            config=thread_config
         )
 
         raw_content = response["messages"][-1].content
@@ -121,6 +331,7 @@ def chat():
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
 
 if __name__ == '__main__':
     app.run(host='0.0.0.0', port=5000)

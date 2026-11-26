@@ -1,0 +1,5 @@
+EXCEL_EXTENSION = '.xlsx'
+BACKTEST_TABLE = 'tblBacktest'
+SHEET_NAME = 'Config'
+BACKTEST_DAILY_TABLE = 'tblBacktest_Daily'
+BACKTEST_CONFIG_TABLE = 'tblBacktest_Config'
