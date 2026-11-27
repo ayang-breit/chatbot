@@ -271,7 +271,7 @@ MODEL_CONFIGS = {
         anthropic_api_key=config.read_encrypted_flag('claude_api_key')
     ),
     "gemini": lambda: ChatGoogleGenerativeAI(
-        model="gemini-2.5-pro",
+        model="gemini-pro-latest",
         google_api_key=config.read_encrypted_flag('gemini_api_key')  # adjust key name if needed
     ),
 }
