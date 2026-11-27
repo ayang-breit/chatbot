@@ -8,6 +8,7 @@ import pandas as pd
 from flask import Flask, jsonify, request
 from langchain.agents import create_agent
 from langchain_anthropic import ChatAnthropic
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 from langchain_community.utilities import SQLDatabase
 from langchain_core.tools import Tool, tool
@@ -263,56 +264,71 @@ tools = [
     get_backtest_status_tool,
 ] + sql_tools
 
+
+MODEL_CONFIGS = {
+    "claude": lambda: ChatAnthropic(
+        model="claude-opus-5-5",
+        anthropic_api_key=config.read_encrypted_flag('claude_api_key')
+    ),
+    "gemini": lambda: ChatGoogleGenerativeAI(
+        model="gemini-2.5-pro",
+        google_api_key=config.read_encrypted_flag('gemini_api_key')  # adjust key name if needed
+    ),
+}
+
 memory = MemorySaver()
-agent_executor = create_agent(llm, tools, checkpointer=memory)
+_agent_cache = {}
+
+def get_agent(model_name: str):
+    key = model_name.lower() if model_name else "claude"
+    if key not in MODEL_CONFIGS:
+        key = "claude"
+
+    if key not in _agent_cache:
+        llm = MODEL_CONFIGS[key]()
+        sql_toolkit = SQLDatabaseToolkit(db=db, llm=llm)
+        all_tools = [
+            dropbox_read_tool,
+            dropbox_list_tool,
+            submit_backtest_tool,
+            get_backtest_status_tool,
+        ] + sql_toolkit.get_tools()
+        _agent_cache[key] = create_agent(llm, all_tools, checkpointer=memory)
+
+    return _agent_cache[key]
 
 
-def build_system_prompt() -> str:
-    return f"""You are a helpful quantitative assistant. Use the tools provided to answer questions, query the database, read Dropbox files, and create or check backtests.
+def build_system_prompt(analyst: Optional[str] = None) -> str:
+    analyst_line = f"You are currently assisting analyst: {analyst}.\n" if analyst else ""
+    return f"""You are a helpful quantitative assistant. {analyst_line}Use the tools provided to answer questions, query the database, read Dropbox files, and create or check backtests.
 
 Backtesting Rules:
-- Use `SubmitBacktest` to write a backtest Excel config and queue it for BacktestService, and `GetBacktestStatus` to check status/results.
-- You may combine metrics, functions, constants, and math operators (+, -, *, /) in `tickermetric`, `open`, and `close` (e.g., `pe * 2`, `sma(priceusd) * 0.95`, or `20`).
-- Every metric or function name you use MUST come from the Valid Metrics / Functions lists below.
-- Default `weight` is 0.01 (1% long) if unspecified. Use negative weights for short positions.
-- If required details (ticker, metric, open condition) are missing or ambiguous, ask a brief clarifying question before calling `SubmitBacktest`.
-- After submitting a backtest, summarize the exact parameters written to the config file.
-
+...
 {format_metrics_for_prompt()}
 """
-
-
-# ---------------------------------------------------------------------------
-# 5. Flask Routes
-# ---------------------------------------------------------------------------
-
-@app.route('/health', methods=['GET'])
-def health():
-    return jsonify({
-        "status": "healthy",
-        "timestamp": datetime.datetime.now().isoformat()
-    }), 200
-
 
 @app.route('/api/chat', methods=['POST'])
 def chat():
     data = request.json
     user_message = data.get("message")
     session_id = data.get("session_id")
+    analyst = data.get("analyst", "Unknown")
+    model_name = data.get("model", "claude")
 
     if not user_message or not session_id:
         return jsonify({"error": "Message and session_id are required"}), 400
 
     try:
+        agent = get_agent(model_name)
         thread_config = {"configurable": {"thread_id": session_id}}
 
         messages_payload = []
         if not memory.get(thread_config):
-            messages_payload.append(("system", build_system_prompt()))
+            messages_payload.append(("system", build_system_prompt(analyst)))
 
         messages_payload.append(("user", user_message))
 
-        response = agent_executor.invoke(
+        response = agent.invoke(
             {"messages": messages_payload},
             config=thread_config
         )
@@ -327,10 +343,17 @@ def chat():
         else:
             final_answer = str(raw_content)
 
-        return jsonify({"response": final_answer})
+        return jsonify({"response": final_answer, "model": model_name})
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify({
+        "status": "healthy",
+        "timestamp": datetime.datetime.now().isoformat()
+    }), 200
 
 
 if __name__ == '__main__':
