@@ -23,6 +23,7 @@ import core.query as query
 import core.tools as t
 
 app = Flask(__name__)
+START_TIME = datetime.datetime.now()
 
 # ---------------------------------------------------------------------------
 # 1. Metric Catalog & AST Expression Validation
@@ -354,11 +355,11 @@ def chat():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-@app.route('/health', methods=['GET'])
+@app.route('/health')
 def health():
     return jsonify({
-        "status": "healthy",
-        "timestamp": datetime.datetime.now().isoformat()
+        'status': 'ok',
+        'start_time': START_TIME.isoformat()
     }), 200
 
 
