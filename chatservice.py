@@ -1,6 +1,7 @@
 import ast
 import datetime
 import io
+import json
 import re
 from typing import List, Literal, Optional, Set, Tuple
 
@@ -22,6 +23,7 @@ import core.query as query
 import core.tools as t
 
 app = Flask(__name__)
+START_TIME = datetime.datetime.now()
 
 # ---------------------------------------------------------------------------
 # 1. Metric Catalog & AST Expression Validation
@@ -254,15 +256,20 @@ db = SQLDatabase.from_uri(
 sql_toolkit = SQLDatabaseToolkit(db=db, llm=llm)
 sql_tools = sql_toolkit.get_tools()
 
+def _as_text(result) -> str:
+    if isinstance(result, str):
+        return result
+    return json.dumps(result, default=str)
+
 dropbox_read_tool = Tool(
     name="DropboxFileReader",
-    func=dropbox.read_dropbox_file,
+    func=lambda path: _as_text(dropbox.read_dropbox_file(path)),
     description="Useful for reading the contents of files stored in Dropbox. Input should be the file path."
 )
 
 dropbox_list_tool = Tool(
     name="DropboxFileList",
-    func=dropbox.list_dropbox_directory,
+    func=lambda path: _as_text(dropbox.list_dropbox_directory(path)),
     description="Useful for listing contents of folders stored in Dropbox. Input should be the file path."
 )
 
@@ -357,11 +364,11 @@ def chat():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-@app.route('/health', methods=['GET'])
+@app.route('/health')
 def health():
     return jsonify({
-        "status": "healthy",
-        "timestamp": datetime.datetime.now().isoformat()
+        'status': 'ok',
+        'start_time': START_TIME.isoformat()
     }), 200
 
 
