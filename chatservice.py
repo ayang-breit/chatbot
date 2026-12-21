@@ -227,7 +227,6 @@ table_descriptions = {
     "tblOMS": "Contains Trades which have been sent to the OMS",
     "tblOMS_Allocations": "Contains the target allocations keyed by account number from tblOMS",
     "tblMockOMS": "Contains Mock Trades",
-    "tblMockOMS_Allocations": "Contains the target allocations keyed by account number from tblMockOMS",
     "tblMetricIDs": "Contains information on what is in tblMetrics (floats), tblMetricsString (strings), and tblMetricsDate (Dates)",
     "tblMetrics": "This is a very large table. It contains daily estimates and market data for every ticker in our universe. MetricIDs are described in tblMetricIDs",
     "tblMetricsDate": "Contains daily estimates and market data for every ticker in our universe. This table stores the metrics which are dates. MetricIDs are described in tblMetricIDs",
